@@ -1,0 +1,762 @@
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "c624ac5a",
+   "metadata": {},
+   "source": [
+    "# OmicsQC: Expression Matrix Quality Control and Exploratory Analysis\n",
+    "\n",
+    "**A reproducible Python workflow for quality assessment, sample-level diagnostics, dimensionality reduction, and visual exploration of gene-expression matrices.**\n",
+    "\n",
+    "OmicsQC is designed for bulk gene-expression data arranged as genes/features in rows and samples in columns. It supports CSV input, missing-value assessment, library-size and distribution diagnostics, sample correlations, PCA, and optional group-aware visualisations.\n",
+    "\n",
+    "> **Scope and interpretation.** OmicsQC is an exploratory quality-control workflow. It does not perform differential expression analysis, batch correction, normalisation appropriate to every assay, or biological inference. The input scale and preprocessing must be understood before interpreting results."
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "1fbc64cf",
+   "metadata": {},
+   "source": [
+    "## 1. Objectives and workflow\n",
+    "\n",
+    "This notebook provides a structured first-pass QC workflow:\n",
+    "\n",
+    "1. Load a gene-by-sample expression matrix and sample metadata.\n",
+    "2. Validate identifiers, numeric values, missingness, and matrix dimensions.\n",
+    "3. Summarise sample-level library size, detected features, and expression distributions.\n",
+    "4. Visualise expression distributions and sample-level relationships.\n",
+    "5. Calculate sample-to-sample correlations.\n",
+    "6. Perform principal component analysis (PCA) on a transformed matrix.\n",
+    "7. Identify potential outlier samples for review.\n",
+    "8. Export QC tables, figures, and reproducibility metadata.\n",
+    "\n",
+    "### Workflow diagram\n",
+    "\n",
+    "```text\n",
+    "Expression matrix + sample metadata\n",
+    "               │\n",
+    "               ▼\n",
+    "       Input validation and QC\n",
+    "               │\n",
+    "      ┌────────┴─────────┐\n",
+    "      ▼                  ▼\n",
+    "Missingness         Sample metrics\n",
+    "      │                  │\n",
+    "      └────────┬─────────┘\n",
+    "               ▼\n",
+    "      Distribution diagnostics\n",
+    "               │\n",
+    "               ▼\n",
+    "       Sample correlation\n",
+    "               │\n",
+    "               ▼\n",
+    "       PCA and group overlays\n",
+    "               │\n",
+    "               ▼\n",
+    "      Flagging for manual review\n",
+    "               │\n",
+    "               ▼\n",
+    "          Export results\n",
+    "```"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "16d20358",
+   "metadata": {},
+   "source": [
+    "## 2. Install and import dependencies\n",
+    "\n",
+    "The notebook uses NumPy and pandas for data handling, Matplotlib and Seaborn for visualisation, and scikit-learn for PCA and scaling. These tools provide exploratory diagnostics, not assay-specific normalisation."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "432a728e",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "%pip -q install numpy pandas matplotlib seaborn scikit-learn scipy"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "2d23a39a",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "import os, sys, platform, warnings\n",
+    "from pathlib import Path\n",
+    "\n",
+    "import numpy as np\n",
+    "import pandas as pd\n",
+    "import matplotlib.pyplot as plt\n",
+    "import seaborn as sns\n",
+    "\n",
+    "from sklearn.decomposition import PCA\n",
+    "from sklearn.preprocessing import StandardScaler\n",
+    "from scipy.stats import zscore\n",
+    "\n",
+    "sns.set_theme(style=\"whitegrid\", context=\"notebook\")\n",
+    "plt.rcParams[\"figure.figsize\"] = (10, 6)\n",
+    "plt.rcParams[\"axes.titleweight\"] = \"bold\"\n",
+    "RANDOM_STATE = 42\n",
+    "\n",
+    "print(\"Python:\", sys.version.split()[0])\n",
+    "print(\"NumPy:\", np.__version__)\n",
+    "print(\"Pandas:\", pd.__version__)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "231b2c66",
+   "metadata": {},
+   "source": [
+    "## 3. Configure the analysis\n",
+    "\n",
+    "The expected input is a matrix with feature identifiers in the first column and sample identifiers in the remaining columns. A separate metadata file can map sample IDs to experimental groups or batches.\n",
+    "\n",
+    "**Important input considerations**\n",
+    "\n",
+    "- Raw count matrices contain non-negative integer counts. Their library sizes can be compared, but raw counts should not be directly treated as normally distributed expression values.\n",
+    "- Log-transformed or normalised expression matrices can be suitable for distribution and PCA diagnostics, depending on the transformation and assay.\n",
+    "- TPM, FPKM, CPM, log-CPM, variance-stabilised counts, and microarray intensities have different statistical properties.\n",
+    "- This notebook does not automatically decide which normalisation is appropriate.\n",
+    "\n",
+    "Set `DATA_MODE` to describe your input. The mode controls only the descriptive library-size calculation and labels in the report. It does not transform or normalise the data."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "0fb8d6b7",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "USE_DEMO_DATA = True\n",
+    "EXPRESSION_FILE = \"/content/expression_matrix.csv\"\n",
+    "METADATA_FILE = \"/content/sample_metadata.csv\"\n",
+    "\n",
+    "FEATURE_ID_COLUMN = \"Gene\"\n",
+    "DATA_MODE = \"raw_counts\"  # \"raw_counts\" or \"transformed\"\n",
+    "GROUP_COLUMN = \"Group\"     # metadata column used for colour annotations"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "87f00ba1",
+   "metadata": {},
+   "source": [
+    "## 4. Load a demonstration matrix or user data\n",
+    "\n",
+    "The demonstration matrix is synthetic and is provided only to demonstrate notebook functionality. It includes three sample groups and modest sample-level variation. It is not biological evidence and should not be used for biological conclusions."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "0eac09ab",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "if USE_DEMO_DATA:\n",
+    "    rng = np.random.default_rng(RANDOM_STATE)\n",
+    "    n_genes = 500\n",
+    "    sample_ids = [f\"S{i:02d}\" for i in range(1, 13)]\n",
+    "    groups = [\"Control\"] * 4 + [\"Treatment_A\"] * 4 + [\"Treatment_B\"] * 4\n",
+    "\n",
+    "    base = rng.negative_binomial(n=8, p=0.35, size=(n_genes, 1)).astype(float)\n",
+    "    group_effect = np.zeros((n_genes, len(sample_ids)))\n",
+    "    group_effect[:65, 4:8] = 1.1\n",
+    "    group_effect[65:125, 8:12] = 1.3\n",
+    "    sample_factors = rng.lognormal(mean=0, sigma=0.18, size=len(sample_ids))\n",
+    "    counts = np.maximum(\n",
+    "        0,\n",
+    "        rng.poisson((base + 1) * np.exp(group_effect) * sample_factors)\n",
+    "    )\n",
+    "    expression_df = pd.DataFrame(\n",
+    "        counts,\n",
+    "        columns=sample_ids\n",
+    "    )\n",
+    "    expression_df.insert(0, FEATURE_ID_COLUMN, [f\"GENE_{i:04d}\" for i in range(1, n_genes+1)])\n",
+    "    metadata_df = pd.DataFrame({\n",
+    "        \"Sample\": sample_ids,\n",
+    "        GROUP_COLUMN: groups,\n",
+    "        \"Batch\": [\"Batch_1\", \"Batch_2\"] * 6\n",
+    "    })\n",
+    "else:\n",
+    "    expression_df = pd.read_csv(EXPRESSION_FILE)\n",
+    "    metadata_df = pd.read_csv(METADATA_FILE) if os.path.exists(METADATA_FILE) else None\n",
+    "\n",
+    "display(expression_df.head())\n",
+    "if metadata_df is not None:\n",
+    "    display(metadata_df.head())\n",
+    "print(\"Expression table dimensions:\", expression_df.shape)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "8c1a75d0",
+   "metadata": {},
+   "source": [
+    "## 5. Validate the expression matrix\n",
+    "\n",
+    "This section checks that the feature identifier column exists, sample columns are numeric, identifiers are unique, and the matrix contains sufficient data for downstream analysis. Non-numeric cells are coerced to missing values and reported. Duplicate feature identifiers are retained but flagged because their handling depends on the upstream quantification workflow."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "5776b638",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "if FEATURE_ID_COLUMN not in expression_df.columns:\n",
+    "    raise ValueError(f\"Feature identifier column '{FEATURE_ID_COLUMN}' was not found.\")\n",
+    "\n",
+    "feature_ids = expression_df[FEATURE_ID_COLUMN].astype(str)\n",
+    "if feature_ids.duplicated().any():\n",
+    "    print(\"WARNING: duplicate feature identifiers detected:\", int(feature_ids.duplicated().sum()))\n",
+    "\n",
+    "sample_matrix = expression_df.drop(columns=[FEATURE_ID_COLUMN]).copy()\n",
+    "sample_matrix.index = feature_ids\n",
+    "sample_matrix = sample_matrix.apply(pd.to_numeric, errors=\"coerce\")\n",
+    "\n",
+    "if sample_matrix.shape[1] < 3:\n",
+    "    raise ValueError(\"At least three samples are recommended for sample-level PCA and correlation diagnostics.\")\n",
+    "if sample_matrix.shape[0] < 2:\n",
+    "    raise ValueError(\"At least two features are required.\")\n",
+    "\n",
+    "non_numeric_missing = int(sample_matrix.isna().sum().sum())\n",
+    "negative_values = int((sample_matrix < 0).sum().sum())\n",
+    "print(\"Features:\", sample_matrix.shape[0])\n",
+    "print(\"Samples:\", sample_matrix.shape[1])\n",
+    "print(\"Missing or non-numeric entries:\", non_numeric_missing)\n",
+    "print(\"Negative values:\", negative_values)\n",
+    "\n",
+    "if DATA_MODE == \"raw_counts\" and negative_values > 0:\n",
+    "    warnings.warn(\"Negative values are unusual for raw count data. Confirm the selected DATA_MODE.\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "17cfff58",
+   "metadata": {},
+   "source": [
+    "## 6. Missingness and feature-level QC\n",
+    "\n",
+    "Missingness is summarised per sample and per feature. A high missingness rate can arise from assay detection limits, data integration, filtering, or file-format problems. The threshold below is a flag for inspection, not an automatic exclusion rule."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "8b10b424",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "missing_by_sample = sample_matrix.isna().mean(axis=0).rename(\"Missing_Fraction\")\n",
+    "missing_by_feature = sample_matrix.isna().mean(axis=1).rename(\"Missing_Fraction\")\n",
+    "\n",
+    "missing_sample_df = missing_by_sample.reset_index()\n",
+    "missing_sample_df.columns = [\"Sample\", \"Missing_Fraction\"]\n",
+    "missing_feature_df = missing_by_feature.reset_index()\n",
+    "missing_feature_df.columns = [FEATURE_ID_COLUMN, \"Missing_Fraction\"]\n",
+    "\n",
+    "fig, axes = plt.subplots(1, 2, figsize=(14, 5))\n",
+    "sns.barplot(data=missing_sample_df, x=\"Sample\", y=\"Missing_Fraction\",\n",
+    "            color=\"#4C78A8\", ax=axes[0])\n",
+    "axes[0].set_title(\"Missing fraction by sample\")\n",
+    "axes[0].tick_params(axis=\"x\", rotation=90)\n",
+    "axes[0].set_ylim(0, max(0.02, missing_sample_df[\"Missing_Fraction\"].max() * 1.2))\n",
+    "\n",
+    "sns.histplot(missing_feature_df[\"Missing_Fraction\"], bins=30,\n",
+    "             color=\"#F58518\", ax=axes[1])\n",
+    "axes[1].set_title(\"Distribution of feature-level missingness\")\n",
+    "axes[1].set_xlabel(\"Missing fraction per feature\")\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n",
+    "\n",
+    "display(missing_sample_df.sort_values(\"Missing_Fraction\", ascending=False).head())"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "9dc1cd4f",
+   "metadata": {},
+   "source": [
+    "## 7. Sample-level metrics\n",
+    "\n",
+    "For raw counts, the column sum is a descriptive library-size proxy. For transformed expression values, a column sum generally does not represent sequencing depth and is labelled as a matrix sum instead.\n",
+    "\n",
+    "The number of detected features is calculated as the number of non-missing values greater than zero. Its interpretation depends on the input scale and the definition of zero in the assay."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "da1c4a9b",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "sample_metrics = pd.DataFrame(index=sample_matrix.columns)\n",
+    "sample_metrics[\"Matrix_Sum\"] = sample_matrix.sum(axis=0, skipna=True)\n",
+    "sample_metrics[\"Detected_Features_gt0\"] = (sample_matrix > 0).sum(axis=0)\n",
+    "sample_metrics[\"Median_Expression\"] = sample_matrix.median(axis=0, skipna=True)\n",
+    "sample_metrics[\"Mean_Expression\"] = sample_matrix.mean(axis=0, skipna=True)\n",
+    "sample_metrics[\"Expression_SD\"] = sample_matrix.std(axis=0, skipna=True)\n",
+    "sample_metrics[\"Missing_Fraction\"] = sample_matrix.isna().mean(axis=0)\n",
+    "\n",
+    "if DATA_MODE == \"raw_counts\":\n",
+    "    sample_metrics = sample_metrics.rename(columns={\"Matrix_Sum\": \"Library_Size\"})\n",
+    "else:\n",
+    "    sample_metrics = sample_metrics.rename(columns={\"Matrix_Sum\": \"Expression_Matrix_Sum\"})\n",
+    "\n",
+    "sample_metrics = sample_metrics.reset_index(names=\"Sample\")\n",
+    "if metadata_df is not None and \"Sample\" in metadata_df.columns:\n",
+    "    sample_metrics = sample_metrics.merge(metadata_df, on=\"Sample\", how=\"left\")\n",
+    "\n",
+    "display(sample_metrics)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "369c8ecd",
+   "metadata": {},
+   "source": [
+    "## 8. Sample-level QC visualisations\n",
+    "\n",
+    "The following plots compare sample-level totals, detected features, medians, and missingness. These are descriptive diagnostics. A sample with a high or low value is not automatically an outlier and should be interpreted with assay-specific expectations and experimental metadata."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "48932eb1",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "fig, axes = plt.subplots(2, 2, figsize=(15, 10))\n",
+    "metrics_to_plot = [\n",
+    "    (\"Library_Size\" if DATA_MODE == \"raw_counts\" else \"Expression_Matrix_Sum\",\n",
+    "     \"Library size\" if DATA_MODE == \"raw_counts\" else \"Expression matrix sum\"),\n",
+    "    (\"Detected_Features_gt0\", \"Detected features (>0)\"),\n",
+    "    (\"Median_Expression\", \"Median expression\"),\n",
+    "    (\"Missing_Fraction\", \"Missing fraction\")\n",
+    "]\n",
+    "for ax, (col, title) in zip(axes.flat, metrics_to_plot):\n",
+    "    sns.barplot(data=sample_metrics, x=\"Sample\", y=col,\n",
+    "                hue=GROUP_COLUMN if GROUP_COLUMN in sample_metrics.columns else None,\n",
+    "                dodge=False, ax=ax, palette=\"Set2\")\n",
+    "    ax.set_title(title)\n",
+    "    ax.tick_params(axis=\"x\", rotation=90)\n",
+    "    if ax.get_legend() is not None:\n",
+    "        ax.legend(title=GROUP_COLUMN, bbox_to_anchor=(1.02, 1), loc=\"upper left\")\n",
+    "plt.tight_layout()\n",
+    "plt.show()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c9d3f6d1",
+   "metadata": {},
+   "source": [
+    "## 9. Expression distribution across samples\n",
+    "\n",
+    "Boxplots and density plots provide a visual overview of sample distributions. Differences can reflect biological effects, technical variation, library composition, or differences in preprocessing. Similar distributions do not prove that samples are free from technical effects."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "47b34e5e",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "plot_matrix = sample_matrix.copy()\n",
+    "# For visualisation only, log1p is applied to non-negative raw counts.\n",
+    "if DATA_MODE == \"raw_counts\":\n",
+    "    plot_matrix = np.log1p(plot_matrix)\n",
+    "\n",
+    "fig, ax = plt.subplots(figsize=(14, 6))\n",
+    "sns.boxplot(data=plot_matrix, showfliers=False, palette=\"Set3\", ax=ax)\n",
+    "ax.set_title(\"Expression distribution by sample\" + (\" (log1p counts)\" if DATA_MODE == \"raw_counts\" else \"\"))\n",
+    "ax.set_xlabel(\"Sample\")\n",
+    "ax.set_ylabel(\"Expression value\")\n",
+    "ax.tick_params(axis=\"x\", rotation=90)\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n",
+    "\n",
+    "fig, ax = plt.subplots(figsize=(12, 6))\n",
+    "for sample in plot_matrix.columns:\n",
+    "    sns.kdeplot(plot_matrix[sample].dropna(), label=sample, ax=ax, linewidth=1.4)\n",
+    "ax.set_title(\"Sample-wise expression density\")\n",
+    "ax.set_xlabel(\"Expression value\")\n",
+    "ax.legend(bbox_to_anchor=(1.02, 1), loc=\"upper left\", ncol=1)\n",
+    "plt.tight_layout()\n",
+    "plt.show()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "762e3203",
+   "metadata": {},
+   "source": [
+    "## 10. Transform data for exploratory correlation and PCA\n",
+    "\n",
+    "For raw counts, `log2(count + 1)` is applied for visual exploration. For already transformed data, values are used as provided. Features with zero variance or insufficient non-missing values are removed. Remaining missing values are imputed using each feature's median solely to enable the multivariate visualisations.\n",
+    "\n",
+    "This simple transform and imputation are not substitutes for methods such as DESeq2 variance-stabilising transformation, edgeR TMM normalisation, limma-voom, or assay-specific preprocessing."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "b52b5948",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "analysis_matrix = sample_matrix.copy()\n",
+    "if DATA_MODE == \"raw_counts\":\n",
+    "    analysis_matrix = np.log2(analysis_matrix + 1)\n",
+    "\n",
+    "# Retain features with at least 80% observed values.\n",
+    "min_observed = int(np.ceil(0.8 * analysis_matrix.shape[1]))\n",
+    "analysis_matrix = analysis_matrix.loc[analysis_matrix.notna().sum(axis=1) >= min_observed]\n",
+    "\n",
+    "# Median imputation is used only for exploratory PCA/correlation.\n",
+    "analysis_matrix = analysis_matrix.apply(lambda row: row.fillna(row.median()), axis=1)\n",
+    "analysis_matrix = analysis_matrix.loc[analysis_matrix.std(axis=1) > 0]\n",
+    "\n",
+    "if analysis_matrix.shape[0] < 2:\n",
+    "    raise ValueError(\"Too few variable features remain after missingness and variance filtering.\")\n",
+    "\n",
+    "print(\"Features retained for multivariate exploration:\", analysis_matrix.shape[0])"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "5e62bd2d",
+   "metadata": {},
+   "source": [
+    "## 11. Sample-to-sample correlation\n",
+    "\n",
+    "Pearson correlation is calculated across the retained feature profiles. Correlation can reveal broad similarity patterns, but it is sensitive to data transformation, highly variable features, and global shifts. Consider Spearman correlation when rank-based similarity is more appropriate."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "805ad783",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "correlation_matrix = analysis_matrix.corr(method=\"pearson\")\n",
+    "fig, ax = plt.subplots(figsize=(10, 8))\n",
+    "sns.heatmap(correlation_matrix, cmap=\"vlag\", vmin=-1, vmax=1, center=0,\n",
+    "            square=True, annot=(len(correlation_matrix) <= 15),\n",
+    "            fmt=\".2f\", linewidths=0.3, cbar_kws={\"label\": \"Pearson correlation\"},\n",
+    "            ax=ax)\n",
+    "ax.set_title(\"Sample-to-sample expression correlation\")\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n",
+    "\n",
+    "upper = correlation_matrix.where(np.triu(np.ones(correlation_matrix.shape), k=1).astype(bool))\n",
+    "pair_corr = upper.stack().reset_index()\n",
+    "pair_corr.columns = [\"Sample_1\", \"Sample_2\", \"Pearson_Correlation\"]\n",
+    "display(pair_corr.sort_values(\"Pearson_Correlation\").head(10))"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "5ab827d0",
+   "metadata": {},
+   "source": [
+    "## 12. Principal component analysis (PCA)\n",
+    "\n",
+    "PCA is performed on the feature-by-sample matrix after centring and scaling each feature across samples. Each point represents a sample. PCA axes capture directions of greatest variance in this transformed matrix. They do not necessarily represent biological pathways or known sources of variation.\n",
+    "\n",
+    "With very small sample sizes, PCA can be unstable. Interpret group separation alongside study design, sample metadata, and independent QC evidence."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "1fb946a7",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "X = analysis_matrix.T.to_numpy(dtype=float)\n",
+    "X_scaled = StandardScaler(with_mean=True, with_std=True).fit_transform(X)\n",
+    "\n",
+    "n_components = min(5, X_scaled.shape[0] - 1, X_scaled.shape[1])\n",
+    "pca = PCA(n_components=n_components, random_state=RANDOM_STATE)\n",
+    "pcs = pca.fit_transform(X_scaled)\n",
+    "\n",
+    "pca_df = pd.DataFrame({\n",
+    "    \"Sample\": analysis_matrix.columns,\n",
+    "    \"PC1\": pcs[:, 0],\n",
+    "    \"PC2\": pcs[:, 1] if pcs.shape[1] > 1 else np.zeros(pcs.shape[0])\n",
+    "})\n",
+    "if metadata_df is not None and \"Sample\" in metadata_df.columns:\n",
+    "    pca_df = pca_df.merge(metadata_df, on=\"Sample\", how=\"left\")\n",
+    "\n",
+    "explained = pca.explained_variance_ratio_ * 100\n",
+    "fig, ax = plt.subplots(figsize=(9, 7))\n",
+    "sns.scatterplot(\n",
+    "    data=pca_df, x=\"PC1\", y=\"PC2\",\n",
+    "    hue=GROUP_COLUMN if GROUP_COLUMN in pca_df.columns else None,\n",
+    "    style=GROUP_COLUMN if GROUP_COLUMN in pca_df.columns else None,\n",
+    "    palette=\"Set1\", s=130, edgecolor=\"black\", ax=ax\n",
+    ")\n",
+    "for _, r in pca_df.iterrows():\n",
+    "    ax.annotate(r[\"Sample\"], (r[\"PC1\"], r[\"PC2\"]),\n",
+    "                xytext=(5, 5), textcoords=\"offset points\", fontsize=9)\n",
+    "ax.set_xlabel(f\"PC1 ({explained[0]:.1f}% variance)\")\n",
+    "ax.set_ylabel(f\"PC2 ({explained[1]:.1f}% variance)\" if len(explained) > 1 else \"PC2\")\n",
+    "ax.set_title(\"PCA of expression profiles\")\n",
+    "ax.legend(bbox_to_anchor=(1.02, 1), loc=\"upper left\")\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n",
+    "\n",
+    "display(pd.DataFrame({\n",
+    "    \"Principal_Component\": [f\"PC{i+1}\" for i in range(len(explained))],\n",
+    "    \"Variance_Explained_Percent\": explained\n",
+    "}))"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "902cfc48",
+   "metadata": {},
+   "source": [
+    "## 13. PCA variance explained\n",
+    "\n",
+    "The scree plot shows the proportion of variance captured by each principal component. A steep decline can indicate that a small number of components capture substantial variation, but there is no universal threshold that determines how many components are biologically meaningful."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "b7e64acd",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "fig, ax = plt.subplots(figsize=(9, 5))\n",
+    "pc_labels = [f\"PC{i+1}\" for i in range(len(explained))]\n",
+    "ax.bar(pc_labels, explained, color=sns.color_palette(\"viridis\", len(explained)))\n",
+    "ax.set_ylabel(\"Variance explained (%)\")\n",
+    "ax.set_title(\"PCA variance explained\")\n",
+    "for i, value in enumerate(explained):\n",
+    "    ax.text(i, value, f\"{value:.1f}%\", ha=\"center\", va=\"bottom\")\n",
+    "plt.tight_layout()\n",
+    "plt.show()"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "6ddec882",
+   "metadata": {},
+   "source": [
+    "## 14. Exploratory outlier flags\n",
+    "\n",
+    "This section flags samples with unusually low pairwise correlation or extreme PCA scores for manual review. The thresholds are heuristic and should not be used to automatically remove samples.\n",
+    "\n",
+    "- **Low mean correlation:** sample mean correlation to all other samples is below a user-defined threshold.\n",
+    "- **Extreme PC score:** absolute PC1 or PC2 z-score exceeds a user-defined value.\n",
+    "\n",
+    "These flags are prompts for investigation, not statistical outlier tests."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "c1fdcd91",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "LOW_MEAN_CORRELATION_THRESHOLD = 0.80\n",
+    "PC_Z_THRESHOLD = 2.5\n",
+    "\n",
+    "mean_corr = correlation_matrix.copy()\n",
+    "np.fill_diagonal(mean_corr.values, np.nan)\n",
+    "mean_corr_by_sample = mean_corr.mean(axis=1)\n",
+    "\n",
+    "pc_z = pca_df[[\"PC1\", \"PC2\"]].apply(\n",
+    "    lambda col: (col - col.mean()) / (col.std(ddof=0) if col.std(ddof=0) else 1)\n",
+    ")\n",
+    "outlier_df = pd.DataFrame({\n",
+    "    \"Sample\": pca_df[\"Sample\"],\n",
+    "    \"Mean_Correlation_To_Others\": pca_df[\"Sample\"].map(mean_corr_by_sample),\n",
+    "    \"PC1_Z\": pc_z[\"PC1\"].values,\n",
+    "    \"PC2_Z\": pc_z[\"PC2\"].values\n",
+    "})\n",
+    "outlier_df[\"Low_Mean_Correlation_Flag\"] = (\n",
+    "    outlier_df[\"Mean_Correlation_To_Others\"] < LOW_MEAN_CORRELATION_THRESHOLD\n",
+    ")\n",
+    "outlier_df[\"Extreme_PCA_Flag\"] = (\n",
+    "    (outlier_df[\"PC1_Z\"].abs() > PC_Z_THRESHOLD) |\n",
+    "    (outlier_df[\"PC2_Z\"].abs() > PC_Z_THRESHOLD)\n",
+    ")\n",
+    "outlier_df[\"Review_Flag\"] = (\n",
+    "    outlier_df[\"Low_Mean_Correlation_Flag\"] |\n",
+    "    outlier_df[\"Extreme_PCA_Flag\"]\n",
+    ")\n",
+    "display(outlier_df.sort_values(\"Review_Flag\", ascending=False))\n",
+    "print(\"Samples flagged for manual review:\", int(outlier_df[\"Review_Flag\"].sum()))"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "ffbf1c03",
+   "metadata": {},
+   "source": [
+    "## 15. Optional group-level sample correlation summary\n",
+    "\n",
+    "When metadata includes a group column, this summary provides average within-group and between-group correlations. It is descriptive and depends on group definitions and sample numbers."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "9eb67889",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "if GROUP_COLUMN in pca_df.columns:\n",
+    "    corr_long = correlation_matrix.stack().reset_index()\n",
+    "    corr_long.columns = [\"Sample_1\", \"Sample_2\", \"Correlation\"]\n",
+    "    corr_long = corr_long[corr_long[\"Sample_1\"] != corr_long[\"Sample_2\"]]\n",
+    "    group_map = metadata_df.set_index(\"Sample\")[GROUP_COLUMN].to_dict()\n",
+    "    corr_long[\"Group_1\"] = corr_long[\"Sample_1\"].map(group_map)\n",
+    "    corr_long[\"Group_2\"] = corr_long[\"Sample_2\"].map(group_map)\n",
+    "    corr_long[\"Relationship\"] = np.where(\n",
+    "        corr_long[\"Group_1\"] == corr_long[\"Group_2\"],\n",
+    "        \"Within group\", \"Between groups\"\n",
+    "    )\n",
+    "    fig, ax = plt.subplots(figsize=(8, 5))\n",
+    "    sns.boxplot(data=corr_long, x=\"Relationship\", y=\"Correlation\",\n",
+    "                hue=\"Relationship\", palette=\"Set2\", legend=False, ax=ax)\n",
+    "    ax.set_title(\"Within-group versus between-group sample correlations\")\n",
+    "    plt.tight_layout()\n",
+    "    plt.show()\n",
+    "else:\n",
+    "    print(f\"No '{GROUP_COLUMN}' column found in metadata. Skipping group-level summary.\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "e88e9a8a",
+   "metadata": {},
+   "source": [
+    "## 16. Export QC results\n",
+    "\n",
+    "The output directory contains sample metrics, missingness summaries, correlation matrices, PCA coordinates, outlier flags, and a record of analysis settings. These outputs should be reviewed before any downstream statistical analysis."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "af5a99d0",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "OUTPUT_DIR = Path(\"omicsqc_results\")\n",
+    "OUTPUT_DIR.mkdir(exist_ok=True)\n",
+    "\n",
+    "sample_metrics.to_csv(OUTPUT_DIR / \"omicsqc_sample_metrics.csv\", index=False)\n",
+    "missing_sample_df.to_csv(OUTPUT_DIR / \"omicsqc_sample_missingness.csv\", index=False)\n",
+    "missing_feature_df.to_csv(OUTPUT_DIR / \"omicsqc_feature_missingness.csv\", index=False)\n",
+    "correlation_matrix.to_csv(OUTPUT_DIR / \"omicsqc_sample_correlations.csv\")\n",
+    "pca_df.to_csv(OUTPUT_DIR / \"omicsqc_pca_coordinates.csv\", index=False)\n",
+    "outlier_df.to_csv(OUTPUT_DIR / \"omicsqc_outlier_review_flags.csv\", index=False)\n",
+    "\n",
+    "settings = pd.DataFrame([{\n",
+    "    \"Data_Mode\": DATA_MODE,\n",
+    "    \"Feature_ID_Column\": FEATURE_ID_COLUMN,\n",
+    "    \"Group_Column\": GROUP_COLUMN,\n",
+    "    \"Missingness_Feature_Filter\": \">=80% observed\",\n",
+    "    \"Raw_Count_Exploratory_Transform\": \"log2(count + 1)\" if DATA_MODE == \"raw_counts\" else \"none\",\n",
+    "    \"PCA_Scaling\": \"z-score per feature\",\n",
+    "    \"PCA_Imputation\": \"feature median\",\n",
+    "    \"Low_Mean_Correlation_Threshold\": LOW_MEAN_CORRELATION_THRESHOLD,\n",
+    "    \"PC_Z_Threshold\": PC_Z_THRESHOLD\n",
+    "}])\n",
+    "settings.to_csv(OUTPUT_DIR / \"omicsqc_analysis_parameters.csv\", index=False)\n",
+    "\n",
+    "print(\"Saved outputs to:\", OUTPUT_DIR.resolve())\n",
+    "for file in sorted(OUTPUT_DIR.iterdir()):\n",
+    "    print(file.name)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "94b8556b",
+   "metadata": {},
+   "source": [
+    "## 17. Scientific interpretation and limitations\n",
+    "\n",
+    "### What the workflow can support\n",
+    "\n",
+    "- Identifying missingness and formatting problems in an expression matrix.\n",
+    "- Describing sample-level distributions and detected-feature counts.\n",
+    "- Exploring sample similarity using correlations.\n",
+    "- Visualising major sources of variation using PCA.\n",
+    "- Flagging samples for additional review based on transparent heuristic criteria.\n",
+    "\n",
+    "### What the workflow cannot establish\n",
+    "\n",
+    "1. It does not determine whether a sample should be excluded.\n",
+    "2. It does not perform batch correction or infer batch effects conclusively.\n",
+    "3. It does not perform differential expression analysis.\n",
+    "4. It does not implement assay-specific normalisation.\n",
+    "5. It does not infer pathways, gene function, or biological mechanisms.\n",
+    "6. PCA separation is not proof of a treatment effect.\n",
+    "7. The demo dataset is synthetic and must not be used for scientific conclusions.\n",
+    "\n",
+    "### Recommended assay-specific next steps\n",
+    "\n",
+    "- **RNA-seq counts:** use established count-based workflows such as DESeq2 or edgeR for normalisation and differential expression. Consider variance-stabilising or voom transformations for exploratory sample-level plots.\n",
+    "- **Microarray:** review background correction, probe annotation, and an appropriate normalisation workflow.\n",
+    "- **Proteomics/metabolomics:** use preprocessing appropriate to missingness mechanisms, intensity distributions, and batch structure.\n",
+    "- **Single-cell data:** this bulk matrix workflow is not a substitute for single-cell QC, cell-level filtering, or pseudobulk analysis.\n",
+    "\n",
+    "Document the assay, quantification method, transformation, filtering, and metadata structure before interpreting any QC plot."
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "5541c7fd",
+   "metadata": {},
+   "source": [
+    "## 18. Reproducibility record and citation\n",
+    "\n",
+    "Record the original input matrix, metadata, package versions, and preprocessing decisions. For a formal project, preserve file checksums and environment specifications.\n",
+    "\n",
+    "**Project:** OmicsQC  \n",
+    "**Version:** 0.1.0  \n",
+    "**Author:** Adhish Mazumder  \n",
+    "**Repository:** https://github.com/AdhishMazumder/OmicsQC\n",
+    "\n",
+    "This notebook is an exploratory QC utility. Cite the repository version used and the underlying assay-specific software used to generate the expression matrix."
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python",
+   "version": "3"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
