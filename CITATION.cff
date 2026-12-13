@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "OmicsQC: Expression Matrix Quality Control and Exploratory Analysis"
+authors:
+  - family-names: Mazumder
+    given-names: Adhish
+version: 0.1.0
+date-released: 2026-12-13
+license: MIT
+repository-code: "https://github.com/AdhishMazumder/OmicsQC"
+keywords:
+  - bioinformatics
+  - omics
+  - gene expression
+  - quality control
+  - PCA
+  - transcriptomics
